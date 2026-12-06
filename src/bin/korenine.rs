@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bollard::container::{Config as DockerConfig, CreateContainerOptions, StartContainerOptions, RemoveContainerOptions, ListContainersOptions, LogsOptions};
-use bollard::image::{CreateImageOptions, PruneImagesOptions, RemoveImageOptions};
+use bollard::image::{CreateImageOptions, ListImagesOptions, PruneImagesOptions, RemoveImageOptions};
 use bollard::models::HostConfig;
 use bollard::auth::DockerCredentials;
 use bollard::Docker;
@@ -418,23 +418,120 @@ async fn pull_image(docker: &Docker, image: &str, creds: &DockerCredentials) -> 
     Ok(())
 }
 
-/// Deletes images no pattern uses any more, then prunes dangling images (an
-/// image becomes dangling when its tag, e.g. `:latest`, is pulled again).
-async fn remove_unused_images(db: &SqlitePool, docker: &Docker, candidates: HashSet<String>) -> Result<()> {
-    let still_used: HashSet<String> = sqlx::query_scalar::<_, String>("SELECT docker_image FROM patterns")
+/// Names of runner containers that are in use right now (the running pattern
+/// and the preloaded one). Every other `jelka-runner-*` container is garbage.
+/// A name is added *before* its container is created, so the cleanup can never
+/// catch a container between its creation and registration.
+static ACTIVE_CONTAINERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn active_containers() -> HashSet<String> {
+    ACTIVE_CONTAINERS.lock().expect("active containers lock poisoned").iter().cloned().collect()
+}
+
+/// `docker.io/library/foo:1` -> `foo:1`, the form Docker uses in `RepoTags`.
+fn familiar_ref(reference: &str) -> &str {
+    let r = reference.strip_prefix("docker.io/").unwrap_or(reference);
+    r.strip_prefix("library/").unwrap_or(r)
+}
+
+/// Repository part of a reference: `reg:5000/org/pat:v1` -> `reg:5000/org/pat`.
+fn repo_of(reference: &str) -> &str {
+    let r = familiar_ref(reference);
+    if let Some((repo, _digest)) = r.split_once('@') {
+        return repo;
+    }
+    match r.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => r,
+    }
+}
+
+/// Registry/namespace part of a repository: `reg/org/pat` -> `reg/org`.
+/// None for single-segment names like `python`, so those never match.
+fn namespace_of(repo: &str) -> Option<&str> {
+    repo.rsplit_once('/').map(|(ns, _)| ns)
+}
+
+/// Aggressive cleanup of runner containers and pattern images:
+/// 1. removes every `jelka-runner-*` container that isn't the current or the
+///    preloaded pattern (running or not),
+/// 2. removes every image that belongs to a pattern repository (or the same
+///    registry namespace as the patterns) but isn't the version a pattern in
+///    the database uses: old tags, old untagged versions, removed patterns.
+///    Each pattern has its own repository, so these are never needed again.
+///    Images a remaining container still uses are skipped until a later pass.
+/// `extra_repos`: repositories of patterns that were just deleted or moved.
+async fn cleanup_runner_resources(db: &SqlitePool, docker: &Docker, extra_repos: &HashSet<String>) -> Result<()> {
+    // --- 1. Containers ---
+    let mut filters = HashMap::new();
+    filters.insert("name".to_string(), vec!["jelka-runner-".to_string()]);
+    let containers = docker.list_containers(Some(ListContainersOptions { all: true, filters, ..Default::default() })).await?;
+    let active = active_containers();
+    let mut stale = Vec::new();
+    for c in &containers {
+        let names: Vec<&str> = c.names.iter().flatten().map(|n| n.trim_start_matches('/')).collect();
+        if !names.iter().any(|n| n.starts_with("jelka-runner-")) || names.iter().any(|n| active.contains(*n)) {
+            continue;
+        }
+        if let Some(id) = &c.id {
+            stale.push(id.clone());
+        }
+    }
+    if !stale.is_empty() {
+        info!("Removing {} stale runner containers", stale.len());
+        futures_util::stream::iter(stale)
+            .for_each_concurrent(4, |id| async move { destroy_container(docker, &id).await })
+            .await;
+    }
+
+    // --- 2. Images ---
+    let wanted: HashSet<String> = sqlx::query_scalar::<_, String>("SELECT docker_image FROM patterns")
         .fetch_all(db).await?
         .iter()
-        .map(|image| normalize_image_ref(image))
+        .map(|image| familiar_ref(&normalize_image_ref(image)).to_string())
+        .collect();
+    let mut repos: HashSet<String> = wanted.iter().map(|r| repo_of(r).to_string()).collect();
+    repos.extend(extra_repos.iter().map(|r| repo_of(r).to_string()));
+    let namespaces: HashSet<String> = repos.iter().filter_map(|r| namespace_of(r)).map(str::to_string).collect();
+    let is_ours = |reference: &str| {
+        let repo = repo_of(reference);
+        repos.contains(repo) || namespace_of(repo).is_some_and(|ns| namespaces.contains(ns))
+    };
+
+    // Images still used by any container (after the removal above).
+    let in_use: HashSet<String> = docker
+        .list_containers(Some(ListContainersOptions::<String> { all: true, ..Default::default() })).await?
+        .into_iter()
+        .filter_map(|c| c.image_id)
         .collect();
 
-    for image in candidates.difference(&still_used) {
-        info!("Removing unused image: {}", image);
-        // force: if a container still uses the image, Docker only removes the
-        // tag and keeps the (now dangling) image until the container is gone;
-        // a later prune then deletes it.
+    let images = docker.list_images(Some(ListImagesOptions::<String> { all: false, ..Default::default() })).await?;
+    for img in images {
+        let refs: Vec<&str> = img.repo_tags.iter().chain(img.repo_digests.iter())
+            .map(|r| familiar_ref(r))
+            .filter(|r| !r.starts_with("<none>"))
+            .collect();
+        if refs.is_empty() || refs.iter().any(|r| wanted.contains(*r)) || in_use.contains(&img.id) {
+            continue;
+        }
+        let ours: Vec<&str> = refs.iter().copied().filter(|r| is_ours(r)).collect();
+        if ours.is_empty() {
+            continue;
+        }
         let options = RemoveImageOptions { force: true, ..Default::default() };
-        if let Err(e) = docker.remove_image(image, Some(options), None).await {
-            warn!("Failed to remove image {}: {}", image, e);
+        if ours.len() == refs.len() {
+            info!("Removing old pattern image {} ({})", ours[0], img.id);
+            if let Err(e) = docker.remove_image(&img.id, Some(options), None).await {
+                warn!("Failed to remove image {}: {}", img.id, e);
+            }
+        } else {
+            // The image is also tagged for something else: only drop our tags.
+            for r in ours.iter().filter(|r| !r.contains('@')) {
+                info!("Untagging old pattern image {}", r);
+                if let Err(e) = docker.remove_image(r, Some(options.clone()), None).await {
+                    warn!("Failed to untag image {}: {}", r, e);
+                }
+            }
         }
     }
 
@@ -459,8 +556,8 @@ async fn process_patterns_update(db: &SqlitePool, docker: &Docker, config: &Mana
     };
 
     let local_patterns = sqlx::query_as::<_, Pattern>("SELECT * FROM patterns").fetch_all(db).await?;
-    // Images that may have become unused: from removed patterns and replaced images.
-    let mut stale_images: HashSet<String> = HashSet::new();
+    // Repositories of removed patterns and of images a pattern moved away from.
+    let mut extra_repos: HashSet<String> = HashSet::new();
 
     for rp in &remote_patterns {
         // One bad entry must not abort the whole sync (including the removals below).
@@ -491,7 +588,7 @@ async fn process_patterns_update(db: &SqlitePool, docker: &Docker, config: &Mana
                     if let Some(lp) = existing {
                         let old_image = normalize_image_ref(&lp.docker_image);
                         if old_image != image {
-                            stale_images.insert(old_image);
+                            extra_repos.insert(repo_of(&old_image).to_string());
                         }
                     }
                 }
@@ -513,11 +610,11 @@ async fn process_patterns_update(db: &SqlitePool, docker: &Docker, config: &Mana
         if !remote_ids.contains(&lp.identifier) {
             info!("Removing obsolete pattern: {}", lp.identifier);
             sqlx::query("DELETE FROM patterns WHERE identifier = ?").bind(&lp.identifier).execute(db).await?;
-            stale_images.insert(normalize_image_ref(&lp.docker_image));
+            extra_repos.insert(repo_of(&normalize_image_ref(&lp.docker_image)).to_string());
         }
     }
 
-    remove_unused_images(db, docker, stale_images).await
+    cleanup_runner_resources(db, docker, &extra_repos).await
 }
 
 // --- Container Helpers ---
@@ -557,11 +654,14 @@ async fn prepare_container(docker: &Docker, p: &Pattern, cfg: &ManagerConfig) ->
         ]), 
         ..Default::default()
     };
-    
+
+    // Register before creating, so the background cleanup never removes it.
+    ACTIVE_CONTAINERS.lock().expect("active containers lock poisoned").push(container_name.clone());
     if let Err(e) = docker.create_container(
         Some(CreateContainerOptions { name: container_name.as_str(), ..Default::default() }),
         config
     ).await {
+        ACTIVE_CONTAINERS.lock().expect("active containers lock poisoned").retain(|n| n != &container_name);
         let _ = std::fs::remove_file(&pattern_pipe);
         return Err(e.into());
     }
@@ -574,6 +674,7 @@ async fn prepare_container(docker: &Docker, p: &Pattern, cfg: &ManagerConfig) ->
 /// ignores SIGTERM unless it installs a handler, so a graceful stop would
 /// usually just wait out its timeout between patterns.)
 async fn destroy_container(docker: &Docker, container_name: &str) {
+    ACTIVE_CONTAINERS.lock().expect("active containers lock poisoned").retain(|n| n != container_name);
     let options = RemoveContainerOptions { force: true, ..Default::default() };
     if let Err(e) = docker.remove_container(container_name, Some(options)).await {
         warn!("Failed to remove container {}: {}", container_name, e);
@@ -677,31 +778,20 @@ async fn main() -> Result<()> {
 
     println!("Listing ontainers");
 
-    // Remove runner containers left over from a previous run (crash/restart);
-    // some may still be running and using memory. The list is taken before we
-    // create any container of our own. Docker filters by name, and removal runs
-    // in the background because there can be many of them.
-    let mut filters = HashMap::new();
-    filters.insert("name".to_string(), vec!["jelka-runner-".to_string()]);
-    match docker.list_containers(Some(ListContainersOptions { all: true, filters, ..Default::default() })).await {
-        Ok(leftovers) => {
-            let ids: Vec<String> = leftovers.into_iter().filter_map(|c| c.id).collect();
-            if !ids.is_empty() {
-                info!("Removing {} leftover runner containers in the background", ids.len());
-                let d = docker.clone();
-                tokio::spawn(async move {
-                    futures_util::stream::iter(ids)
-                        .for_each_concurrent(4, |id| {
-                            let d = d.clone();
-                            async move { destroy_container(&d, &id).await }
-                        })
-                        .await;
-                    info!("Leftover runner containers removed.");
-                });
+    // Remove stale runner containers and old pattern images: once right away
+    // (leftovers from a previous run, possibly still running) and then
+    // periodically, so nothing can pile up even if a removal fails once.
+    let (db_g, dock_g) = (pool.clone(), docker.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5 * 60));
+        loop {
+            tick.tick().await;
+            let _sync_guard = SYNC_LOCK.lock().await;
+            if let Err(e) = cleanup_runner_resources(&db_g, &dock_g, &HashSet::new()).await {
+                warn!("Runner cleanup failed: {:#}", e);
             }
         }
-        Err(e) => warn!("Could not list leftover runner containers: {}", e),
-    }
+    });
 
     println!("Zlistano");
 
