@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use bollard::container::{Config as DockerConfig, CreateContainerOptions, StartContainerOptions, StopContainerOptions, RemoveContainerOptions, ListContainersOptions, LogsOptions};
+use bollard::container::{Config as DockerConfig, CreateContainerOptions, StartContainerOptions, RemoveContainerOptions, ListContainersOptions, LogsOptions};
+use bollard::image::{CreateImageOptions, PruneImagesOptions, RemoveImageOptions};
 use bollard::models::HostConfig;
 use bollard::auth::DockerCredentials;
 use bollard::Docker;
@@ -12,7 +13,9 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, oneshot, Notify};
 use tokio::time::{sleep, Duration};
 use tokio_util::io::StreamReader;
-use tokio::io::{AsyncBufReadExt, BufReader, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use std::collections::{HashMap, HashSet};
 use tracing::{error, info, warn, debug};
 use uuid::Uuid;
 use std::str::FromStr;
@@ -239,32 +242,94 @@ async fn start_interaction_listener(
 
 // --- Throttler Task ---
 
+/// Longest line accepted from a pattern (a frame is ~6 KB). Longer lines are
+/// thrown away, so a pattern that never prints a newline can't make the
+/// manager buffer an unbounded amount of data.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+enum LineRead {
+    Line,
+    TooLong,
+    Eof,
+}
+
+/// Reads one `\n`-terminated line into `buf` (without the newline), keeping at
+/// most `max` bytes in memory.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(reader: &mut R, buf: &mut Vec<u8>, max: usize) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if too_long { LineRead::TooLong } else if buf.is_empty() { LineRead::Eof } else { LineRead::Line });
+        }
+        let (chunk, consumed, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (&available[..i], i + 1, true),
+            None => (available, available.len(), false),
+        };
+        if !too_long {
+            if buf.len() + chunk.len() > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            return Ok(if too_long { LineRead::TooLong } else { LineRead::Line });
+        }
+    }
+}
+
 async fn start_throttler(
     pattern_pipe_path: String,
     global_pipe_path: String,
     expected_leds: usize,
     ready_tx: oneshot::Sender<()>,
 ) -> Result<()> {
+    // Both FIFOs are opened read+write, so open() never blocks, and use tokio's
+    // non-blocking pipe types. tokio::fs::File does its I/O on blocking threads
+    // that abort() can't stop: a throttler blocked on a full or silent pipe used
+    // to keep a thread (and the pipe) alive forever. These close on abort.
+
     // 1. Open global pipe (Output)
     let file_out_std = std::fs::OpenOptions::new()
         .write(true)
         .read(true)
         .open(&global_pipe_path)
         .context("Global pipe missing. Driver running?")?;
-    let mut writer = tokio::fs::File::from_std(file_out_std);
+    let mut writer = pipe::Sender::from_file(file_out_std).context("Global pipe is not a FIFO")?;
 
-    // 2. Open pattern pipe (Input)
-    let _ = ready_tx.send(()); 
-    
-    let file_in = tokio::fs::File::open(&pattern_pipe_path).await
+    // 2. Open pattern pipe (Input). We hold a write end too, so we never see EOF
+    // when the pattern exits; the main loop notices that and aborts this task.
+    let file_in = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pattern_pipe_path)
         .context("Failed to open pattern FIFO")?;
-    let mut reader = BufReader::new(file_in).lines();
+    let mut reader = BufReader::new(pipe::Receiver::from_file(file_in).context("Pattern pipe is not a FIFO")?);
+    let _ = ready_tx.send(());
 
     let mut fps = 60.0;
     let mut header_received = false;
     let expected_len = 1 + (expected_leds * 6);
+    let mut buf = Vec::with_capacity(expected_len + 2);
+    let mut warned_too_long = false;
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    loop {
+        match read_line_bounded(&mut reader, &mut buf, MAX_LINE_BYTES).await? {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                if !warned_too_long {
+                    warn!("Throttler: pattern wrote a line longer than {} bytes, discarding it", MAX_LINE_BYTES);
+                    warned_too_long = true;
+                }
+                continue;
+            }
+            LineRead::Line => {}
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else { continue };
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
 
@@ -279,7 +344,11 @@ async fn start_throttler(
             continue;
         }
 
-        if !trimmed.starts_with('#') || trimmed.len() != expected_len {
+        // Only forward well-formed frames: '#' followed by hex digits.
+        if !trimmed.starts_with('#')
+            || trimmed.len() != expected_len
+            || !trimmed.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        {
             continue;
         }
 
@@ -319,46 +388,136 @@ async fn get_next_pattern(db: &SqlitePool, current: Option<&Pattern>) -> Result<
     }
 }
 
+/// Only one sync at a time: the startup sync and SSE updates can overlap.
+static SYNC_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// The Docker API pulls *every* tag of a repository when the reference has no
+/// tag, so make the implicit `:latest` explicit (it is what `create_container`
+/// runs anyway).
+fn normalize_image_ref(image: &str) -> String {
+    let image = image.trim();
+    let last_segment = image.rsplit('/').next().unwrap_or(image);
+    if last_segment.contains(':') || last_segment.contains('@') {
+        image.to_string()
+    } else {
+        format!("{}:latest", image)
+    }
+}
+
+async fn pull_image(docker: &Docker, image: &str, creds: &DockerCredentials) -> Result<()> {
+    let mut pull = docker.create_image(
+        Some(CreateImageOptions { from_image: image.to_string(), ..Default::default() }),
+        None,
+        Some(creds.clone()),
+    );
+    while let Some(item) = pull.next().await {
+        if let Some(err) = item?.error {
+            anyhow::bail!("{}", err);
+        }
+    }
+    Ok(())
+}
+
+/// Deletes images no pattern uses any more, then prunes dangling images (an
+/// image becomes dangling when its tag, e.g. `:latest`, is pulled again).
+async fn remove_unused_images(db: &SqlitePool, docker: &Docker, candidates: HashSet<String>) -> Result<()> {
+    let still_used: HashSet<String> = sqlx::query_scalar::<_, String>("SELECT docker_image FROM patterns")
+        .fetch_all(db).await?
+        .iter()
+        .map(|image| normalize_image_ref(image))
+        .collect();
+
+    for image in candidates.difference(&still_used) {
+        info!("Removing unused image: {}", image);
+        // force: if a container still uses the image, Docker only removes the
+        // tag and keeps the (now dangling) image until the container is gone;
+        // a later prune then deletes it.
+        let options = RemoveImageOptions { force: true, ..Default::default() };
+        if let Err(e) = docker.remove_image(image, Some(options), None).await {
+            warn!("Failed to remove image {}: {}", image, e);
+        }
+    }
+
+    match docker.prune_images(None::<PruneImagesOptions<String>>).await {
+        Ok(resp) => {
+            if resp.images_deleted.is_some_and(|d| !d.is_empty()) {
+                info!("Pruned dangling images, reclaimed {} MB", resp.space_reclaimed.unwrap_or(0) / 1_000_000);
+            }
+        }
+        Err(e) => warn!("Image prune failed: {}", e),
+    }
+    Ok(())
+}
+
 async fn process_patterns_update(db: &SqlitePool, docker: &Docker, config: &ManagerConfig, remote_patterns: Vec<RemotePattern>) -> Result<()> {
+    let _sync_guard = SYNC_LOCK.lock().await;
     info!("Syncing {} patterns from remote...", remote_patterns.len());
     let creds = DockerCredentials {
         username: Some(config.registry_user.clone()),
         password: Some(config.registry_pass.clone()),
         ..Default::default()
     };
-    
+
     let local_patterns = sqlx::query_as::<_, Pattern>("SELECT * FROM patterns").fetch_all(db).await?;
+    // Images that may have become unused: from removed patterns and replaced images.
+    let mut stale_images: HashSet<String> = HashSet::new();
 
     for rp in &remote_patterns {
-        let changed_date = DateTime::parse_from_rfc3339(&rp.changed)?.with_timezone(&Utc);
+        // One bad entry must not abort the whole sync (including the removals below).
+        let changed_date = match DateTime::parse_from_rfc3339(&rp.changed) {
+            Ok(d) => d.with_timezone(&Utc),
+            Err(e) => {
+                warn!("Skipping pattern {}: invalid 'changed' date {:?}: {}", rp.identifier, rp.changed, e);
+                continue;
+            }
+        };
+        let image = normalize_image_ref(&rp.docker);
         let existing = local_patterns.iter().find(|p| p.identifier == rp.identifier);
+        let needs_pull = match existing {
+            None => true,
+            Some(lp) => changed_date > lp.changed || normalize_image_ref(&lp.docker_image) != image,
+        };
 
-        if existing.is_none() || changed_date > existing.unwrap().changed {
-            info!("Updating image: {}", rp.identifier);
-            let mut pull = docker.create_image(
-                Some(bollard::image::CreateImageOptions { from_image: rp.docker.clone(), ..Default::default() }),
-                None,
-                Some(creds.clone())
-            );
-            while let Some(_) = pull.next().await {}
-
-            sqlx::query("INSERT INTO patterns (identifier, name, docker_image, duration, enabled, changed, last_run) 
-                         VALUES (?,?,?,?,?,?,?) ON CONFLICT(identifier) DO UPDATE SET 
-                            name=excluded.name, docker_image=excluded.docker_image, 
-                            duration=excluded.duration, changed=excluded.changed, enabled=excluded.enabled")
-                .bind(&rp.identifier).bind(&rp.name).bind(&rp.docker).bind(rp.duration)
-                .bind(rp.enabled).bind(changed_date).bind(Utc::now()).execute(db).await?;
+        if needs_pull {
+            info!("Updating image: {} ({})", rp.identifier, image);
+            match pull_image(docker, &image, &creds).await {
+                Ok(()) => {
+                    sqlx::query("INSERT INTO patterns (identifier, name, docker_image, duration, enabled, changed, last_run)
+                                 VALUES (?,?,?,?,?,?,?) ON CONFLICT(identifier) DO UPDATE SET
+                                    name=excluded.name, docker_image=excluded.docker_image,
+                                    duration=excluded.duration, changed=excluded.changed, enabled=excluded.enabled")
+                        .bind(&rp.identifier).bind(&rp.name).bind(&image).bind(rp.duration)
+                        .bind(rp.enabled).bind(changed_date).bind(Utc::now()).execute(db).await?;
+                    if let Some(lp) = existing {
+                        let old_image = normalize_image_ref(&lp.docker_image);
+                        if old_image != image {
+                            stale_images.insert(old_image);
+                        }
+                    }
+                }
+                // Don't record the new version, so the next sync retries the pull.
+                // An existing pattern keeps its old image in the meantime.
+                Err(e) => error!("Failed to pull {} for pattern {}: {:#}", image, rp.identifier, e),
+            }
         }
+
+        // Settings that don't need a new image (e.g. enabling/disabling a
+        // pattern) are applied on every sync, not only when `changed` moves.
+        sqlx::query("UPDATE patterns SET name = ?, duration = ?, enabled = ? WHERE identifier = ?")
+            .bind(&rp.name).bind(rp.duration).bind(rp.enabled).bind(&rp.identifier)
+            .execute(db).await?;
     }
 
-    let remote_ids: std::collections::HashSet<&String> = remote_patterns.iter().map(|rp| &rp.identifier).collect();
-    for lp in local_patterns {
+    let remote_ids: HashSet<&String> = remote_patterns.iter().map(|rp| &rp.identifier).collect();
+    for lp in &local_patterns {
         if !remote_ids.contains(&lp.identifier) {
             info!("Removing obsolete pattern: {}", lp.identifier);
-            let _ = sqlx::query("DELETE FROM patterns WHERE identifier = ?").bind(lp.identifier).execute(db).await;
+            sqlx::query("DELETE FROM patterns WHERE identifier = ?").bind(&lp.identifier).execute(db).await?;
+            stale_images.insert(normalize_image_ref(&lp.docker_image));
         }
     }
-    Ok(())
+
+    remove_unused_images(db, docker, stale_images).await
 }
 
 // --- Container Helpers ---
@@ -399,12 +558,26 @@ async fn prepare_container(docker: &Docker, p: &Pattern, cfg: &ManagerConfig) ->
         ..Default::default()
     };
     
-    docker.create_container(
-        Some(CreateContainerOptions { name: container_name.as_str(), ..Default::default() }), 
+    if let Err(e) = docker.create_container(
+        Some(CreateContainerOptions { name: container_name.as_str(), ..Default::default() }),
         config
-    ).await?;
-    
+    ).await {
+        let _ = std::fs::remove_file(&pattern_pipe);
+        return Err(e.into());
+    }
+
     Ok((container_name, pattern_pipe))
+}
+
+/// Kills and removes a runner container. Errors are logged, not returned.
+/// (force-remove sends SIGKILL right away. A pattern runs as PID 1, which
+/// ignores SIGTERM unless it installs a handler, so a graceful stop would
+/// usually just wait out its timeout between patterns.)
+async fn destroy_container(docker: &Docker, container_name: &str) {
+    let options = RemoveContainerOptions { force: true, ..Default::default() };
+    if let Err(e) = docker.remove_container(container_name, Some(options)).await {
+        warn!("Failed to remove container {}: {}", container_name, e);
+    }
 }
 
 async fn get_container_logs(docker: &Docker, container_name: &str) -> String {
@@ -450,7 +623,11 @@ async fn sse_listener(state_lock: Arc<Mutex<AppState>>, docker: Docker) {
                             },
                             "patterns" => if let Ok(rem) = serde_json::from_str::<Vec<RemotePattern>>(&data_buffer) {
                                 let (db, d, cfg) = { let s = state_lock.lock().await; (s.db.clone(), docker.clone(), s.config.clone()) };
-                                tokio::spawn(async move { let _ = process_patterns_update(&db, &d, &cfg, rem).await; });
+                                tokio::spawn(async move {
+                                    if let Err(e) = process_patterns_update(&db, &d, &cfg, rem).await {
+                                        error!("Pattern sync failed: {:#}", e);
+                                    }
+                                });
                             },
                             _ => {}
                         }
@@ -500,14 +677,31 @@ async fn main() -> Result<()> {
 
     println!("Listing ontainers");
 
-    //let containers = docker.list_containers(Some(ListContainersOptions::<String> { all: true, ..Default::default() })).await?;
-    //for c in containers {
-    //    if let Some(names) = c.names {
-    //        if names.iter().any(|n| n.contains("jelka-runner-")) {
-    //            let _ = docker.remove_container(c.id.as_ref().unwrap(), Some(RemoveContainerOptions { force: true, ..Default::default() })).await;
-    //        }
-    //    }
-   // }
+    // Remove runner containers left over from a previous run (crash/restart);
+    // some may still be running and using memory. The list is taken before we
+    // create any container of our own. Docker filters by name, and removal runs
+    // in the background because there can be many of them.
+    let mut filters = HashMap::new();
+    filters.insert("name".to_string(), vec!["jelka-runner-".to_string()]);
+    match docker.list_containers(Some(ListContainersOptions { all: true, filters, ..Default::default() })).await {
+        Ok(leftovers) => {
+            let ids: Vec<String> = leftovers.into_iter().filter_map(|c| c.id).collect();
+            if !ids.is_empty() {
+                info!("Removing {} leftover runner containers in the background", ids.len());
+                let d = docker.clone();
+                tokio::spawn(async move {
+                    futures_util::stream::iter(ids)
+                        .for_each_concurrent(4, |id| {
+                            let d = d.clone();
+                            async move { destroy_container(&d, &id).await }
+                        })
+                        .await;
+                    info!("Leftover runner containers removed.");
+                });
+            }
+        }
+        Err(e) => warn!("Could not list leftover runner containers: {}", e),
+    }
 
     println!("Zlistano");
 
@@ -523,8 +717,14 @@ async fn main() -> Result<()> {
     let (db_c, cfg_c, dock_c) = (pool.clone(), config.clone(), docker.clone());
     tokio::spawn(async move {
         let client = reqwest::Client::new();
-        if let Ok(res) = client.get(format!("{}/runner/patterns", cfg_c.server_addr)).send().await {
-            if let Ok(rem) = res.json::<Vec<RemotePattern>>().await { let _ = process_patterns_update(&db_c, &dock_c, &cfg_c, rem).await; }
+        let result = async {
+            let rem = client.get(format!("{}/runner/patterns", cfg_c.server_addr)).send().await?
+                .error_for_status()?
+                .json::<Vec<RemotePattern>>().await?;
+            process_patterns_update(&db_c, &dock_c, &cfg_c, rem).await
+        }.await;
+        if let Err(e) = result {
+            error!("Initial pattern sync failed: {:#}", e);
         }
     });
 
@@ -558,7 +758,7 @@ async fn main() -> Result<()> {
         if interruption_pending && next_pattern_data.is_some() {
             info!("Interruption detected. Dropping pre-loaded sequential pattern.");
             if let Some((_, name, pipe)) = next_pattern_data.take() {
-                let _ = docker.remove_container(&name, Some(RemoveContainerOptions { force: true, ..Default::default() })).await;
+                destroy_container(&docker, &name).await;
                 let _ = tokio::fs::remove_file(&pipe).await;
             }
         }
@@ -582,7 +782,13 @@ async fn main() -> Result<()> {
                         // Prepare the container
                         match prepare_container(&docker, &pat, &cfg).await {
                             Ok((name, pipe)) => (pat, name, pipe),
-                            Err(e) => { error!("Failed to prepare container: {}", e); sleep(Duration::from_secs(1)).await; continue; }
+                            Err(e) => {
+                                error!("Failed to prepare container for {}: {}", pat.identifier, e);
+                                // Move past it, or the rotation retries this same pattern forever.
+                                current_p = Some(pat);
+                                sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
                         }
                     },
                     None => { sleep(Duration::from_secs(5)).await; continue; }
@@ -610,10 +816,14 @@ async fn main() -> Result<()> {
         info!(">>> Starting: {} ({})", p.name, p.identifier);
         
         if let Err(e) = docker.start_container(&container_name, None::<StartContainerOptions<String>>).await {
-            error!("Start failed: {}", e); 
+            error!("Start failed for {}: {}", p.identifier, e);
             // Cleanup on start fail
-            let _ = docker.remove_container(&container_name, Some(RemoveContainerOptions { force: true, ..Default::default() })).await;
+            destroy_container(&docker, &container_name).await;
             throttler_handle.abort();
+            let _ = tokio::fs::remove_file(&p_pipe).await;
+            // Move past it, or the rotation retries this same pattern forever.
+            current_p = Some(p);
+            sleep(Duration::from_secs(1)).await;
             continue;
         }
 
@@ -663,20 +873,25 @@ async fn main() -> Result<()> {
             tokio::select! {
                 // Case A: Interruption signal received
                 _ = notify.notified() => {
-                    info!("Interruption triggered! stopping current pattern.");
-                    break; 
+                    // notify_one() leaves a permit behind when nobody is waiting. If the
+                    // interruption arrived during the previous cleanup, STEP 2 already
+                    // picked it up and it is the pattern running now, so only stop if an
+                    // interruption is still pending.
+                    if state.lock().await.interruption.is_some() {
+                        info!("Interruption triggered! stopping current pattern.");
+                        break;
+                    }
                 }
                 // Case B: Wait for next tick (500ms) or end of pattern
-                _ = sleep(Duration::from_millis(500)) => {
-                    continue;
-                }
+                _ = sleep(Duration::from_millis(500)) => {}
             }
         }
 
         // --- Cleanup ---
-        let _ = docker.stop_container(&container_name, Some(StopContainerOptions { t: 1 })); // Reduced timeout
-        let _ = docker.remove_container(&container_name, Some(RemoveContainerOptions { force: true, ..Default::default() }));
-        
+        // Must be awaited: a bollard future that is dropped without `.await` sends
+        // nothing to Docker, and the pattern would keep running.
+        destroy_container(&docker, &container_name).await;
+
         throttler_handle.abort();
         let _ = throttler_handle.await; 
 
