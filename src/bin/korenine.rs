@@ -487,7 +487,7 @@ async fn main() -> Result<()> {
         let _ = std::fs::remove_dir_all(&shm_path);
     }
     std::fs::create_dir_all(&shm_path)?;
-    std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o777))?;
+    // std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o777))?;
 
     // 2. Spawn the listener
     let interact_url = config.interaction_url.clone(); // Or load from config if different
@@ -495,17 +495,21 @@ async fn main() -> Result<()> {
     let interact_shm = shm_path.clone();
     
     tokio::spawn(async move {
-        start_interaction_listener(interact_url, interact_token, interact_shm).await;
+        // start_interaction_listener(interact_url, interact_token, interact_shm).await;
     });
 
-    let containers = docker.list_containers(Some(ListContainersOptions::<String> { all: true, ..Default::default() })).await?;
-    for c in containers {
-        if let Some(names) = c.names {
-            if names.iter().any(|n| n.contains("jelka-runner-")) {
-                let _ = docker.remove_container(c.id.as_ref().unwrap(), Some(RemoveContainerOptions { force: true, ..Default::default() })).await;
-            }
-        }
-    }
+    println!("Listing ontainers");
+
+    //let containers = docker.list_containers(Some(ListContainersOptions::<String> { all: true, ..Default::default() })).await?;
+    //for c in containers {
+    //    if let Some(names) = c.names {
+    //        if names.iter().any(|n| n.contains("jelka-runner-")) {
+    //            let _ = docker.remove_container(c.id.as_ref().unwrap(), Some(RemoveContainerOptions { force: true, ..Default::default() })).await;
+    //        }
+    //    }
+   // }
+
+    println!("Zlistano");
 
     let state = Arc::new(Mutex::new(AppState {
         db: pool.clone(),
@@ -514,6 +518,8 @@ async fn main() -> Result<()> {
         notify: Arc::new(Notify::new())
     }));
     
+    println!("Neki z bazo");
+
     let (db_c, cfg_c, dock_c) = (pool.clone(), config.clone(), docker.clone());
     tokio::spawn(async move {
         let client = reqwest::Client::new();
@@ -521,6 +527,8 @@ async fn main() -> Result<()> {
             if let Ok(rem) = res.json::<Vec<RemotePattern>>().await { let _ = process_patterns_update(&db_c, &dock_c, &cfg_c, rem).await; }
         }
     });
+
+   println!("Neki drugega");
 
     tokio::spawn(sse_listener(state.clone(), docker.clone()));
     let cfg_p = config.clone();
